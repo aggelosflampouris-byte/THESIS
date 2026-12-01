@@ -61,6 +61,8 @@ import com.example.thesis.repository.GroupManagementPolicy
 import com.example.thesis.security.ScreenSecurityManager
 import com.example.thesis.security.ScreenSecurityPolicy
 import com.example.thesis.ui.dialogs.AppUpdateDialog
+import com.example.thesis.ui.dialogs.ContactActionsDialog
+import com.example.thesis.ui.dialogs.DeleteContactConfirmationDialog
 import com.example.thesis.ui.dialogs.EditContactNicknameDialog
 import com.example.thesis.ui.dialogs.EditMyNicknameDialog
 import com.example.thesis.ui.dialogs.GDPRShredConfirmationDialog
@@ -223,6 +225,8 @@ fun ThesisMessagingApp(viewModel: ChatViewModel) {
     var showQrDownloadDialog by rememberSaveable { mutableStateOf(false) }
     var showExportNoLockConfirmDialog by rememberSaveable { mutableStateOf(false) }
     var nicknameEditTarget by remember { mutableStateOf<Conversation?>(null) }
+    var contactActionsTarget by remember { mutableStateOf<Conversation.Dm?>(null) }
+    var deleteContactTarget by remember { mutableStateOf<Conversation.Dm?>(null) }
 
     var draft by rememberSaveable(selectedConversation?.id) { mutableStateOf("") }
 
@@ -541,6 +545,43 @@ fun ThesisMessagingApp(viewModel: ChatViewModel) {
         )
     }
 
+    contactActionsTarget?.let { targetDm ->
+        val contactLabel = GroupManagementPolicy.resolveSenderDisplayLabel(
+            targetDm.dm.peerInboxId,
+            nicknameSnapshot
+        )
+        ContactActionsDialog(
+            contactLabel = contactLabel,
+            onEditNickname = {
+                contactActionsTarget = null
+                nicknameEditTarget = targetDm
+            },
+            onDeleteContact = {
+                contactActionsTarget = null
+                deleteContactTarget = targetDm
+            },
+            onDismiss = { contactActionsTarget = null }
+        )
+    }
+
+    deleteContactTarget?.let { targetDm ->
+        val contactLabel = GroupManagementPolicy.resolveSenderDisplayLabel(
+            targetDm.dm.peerInboxId,
+            nicknameSnapshot
+        )
+        DeleteContactConfirmationDialog(
+            contactLabel = contactLabel,
+            onConfirmDelete = {
+                deleteContactTarget = null
+                contactActionsTarget = null
+                nicknameEditTarget = null
+                showProtocolInspectorDialog = false
+                viewModel.deleteContact(targetDm)
+            },
+            onDismiss = { deleteContactTarget = null }
+        )
+    }
+
     if (showMyIdentityQrDialog) {
         MyIdentityQrDialog(
             address = walletAddress,
@@ -641,6 +682,8 @@ fun ThesisMessagingApp(viewModel: ChatViewModel) {
             onConfirmShred = {
                 showShredConfirmationDialog = false
                 nicknameEditTarget = null
+                contactActionsTarget = null
+                deleteContactTarget = null
                 viewModel.performCryptoShredding()
             }
         )
@@ -707,6 +750,9 @@ fun ThesisMessagingApp(viewModel: ChatViewModel) {
                         },
                         onEditContactNickname = {
                             selectedConversation?.let { nicknameEditTarget = it }
+                        },
+                        onDeleteContact = {
+                            (selectedConversation as? Conversation.Dm)?.let { deleteContactTarget = it }
                         },
                         onStartVoiceCall = {
                             val targetConv = selectedConversation
@@ -918,7 +964,7 @@ fun ThesisMessagingApp(viewModel: ChatViewModel) {
                                     viewModel = viewModel,
                                     nicknameSnapshot = nicknameSnapshot,
                                     searchQuery = searchQuery,
-                                    onEditContactNickname = { conv -> nicknameEditTarget = conv }
+                                    onContactLongClick = { dm -> contactActionsTarget = dm }
                                 )
                             }
                         }
@@ -1208,7 +1254,7 @@ private fun InboxDashboardScreenHost(
     viewModel: ChatViewModel,
     nicknameSnapshot: NicknameSnapshot,
     searchQuery: String,
-    onEditContactNickname: (Conversation) -> Unit
+    onContactLongClick: (Conversation.Dm) -> Unit
 ) {
     // Recolectamos conversaciones, avances de mensajes y no leidos solo cuando la pestana Chats es visible.
     val conversations by viewModel.conversations.collectAsState()
@@ -1222,7 +1268,7 @@ private fun InboxDashboardScreenHost(
         nicknameSnapshot = nicknameSnapshot,
         searchQuery = searchQuery,
         onSelectConversation = { conv -> viewModel.selectConversation(conv) },
-        onEditContactNickname = onEditContactNickname
+        onContactLongClick = onContactLongClick
     )
 }
 

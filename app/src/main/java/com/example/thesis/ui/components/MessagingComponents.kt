@@ -83,6 +83,7 @@ internal fun MessagingTopBar(
     onOpenProtocolInspector: () -> Unit = {},
     onOpenGroupInfo: () -> Unit = {},
     onEditContactNickname: () -> Unit = {},
+    onDeleteContact: () -> Unit = {},
     onStartVoiceCall: () -> Unit = {},
     onStartVideoCall: () -> Unit = {}
 ) {
@@ -319,6 +320,25 @@ internal fun MessagingTopBar(
                                     onOpenLogs()
                                 }
                             )
+                            if (isDmMenu) {
+                                HorizontalDivider(
+                                    thickness = 0.5.dp,
+                                    color = MaterialTheme.colorScheme.outlineVariant
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "Διαγραφή επαφής",
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    },
+                                    enabled = !isShredding,
+                                    onClick = {
+                                        showChatMenu = false
+                                        onDeleteContact()
+                                    }
+                                )
+                            }
                         }
                     }
                 } else if (!isSettingsTab && engineState is XmtpEngineState.Ready) {

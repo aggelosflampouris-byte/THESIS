@@ -1304,4 +1304,178 @@ class ConversationRepositoryTest {
         coVerify(exactly = 1) { mockGroup.leaveGroup() }
         coVerify(exactly = 1) { mockGroup.updateConsentState(ConsentState.DENIED) }
     }
+
+    @Test
+    fun test_deleteContact_deniesConsentClearsNicknamesAndIgnoresIncomingStream() = runTest(testDispatcher) {
+        val peerInbox = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val convId = "dm_delete_1"
+        every { mockClient.inboxId } returns testSenderAddress
+
+        val nicknameStorage = InMemoryNicknameStorage()
+        nicknameStorage.setLocalContactNickname(peerInbox, "Alice Local")
+        nicknameStorage.setLocalContactNickname(convId, "Alice Alias")
+        nicknameStorage.setSharedPeerNickname(peerInbox, "Alice Shared")
+
+        val mockDm = mockk<Dm>(relaxed = true) {
+            every { id } returns convId
+            every { this@mockk.peerInboxId } returns peerInbox
+            coEvery { consentState() } returns ConsentState.ALLOWED
+        }
+        val convDm = Conversation.Dm(mockDm)
+        val allStream = MutableSharedFlow<DecodedMessage>()
+        every { mockConversations.streamAllMessages() } returns allStream
+        coEvery { mockConversations.findConversation(convId) } returns convDm
+
+        val firstMsg = mockk<DecodedMessage>(relaxed = true) {
+            every { id } returns "msg_before_delete"
+            every { conversationId } returns convId
+            every { senderInboxId } returns peerInbox
+            every { encodedContent.type } returns ContentTypeText
+            every { content<Any>() } returns "Hello"
+            every { body } returns "Hello"
+            every { sentAt } returns Date(1_000L)
+        }
+        val blockedMsg = mockk<DecodedMessage>(relaxed = true) {
+            every { id } returns "msg_after_delete"
+            every { conversationId } returns convId
+            every { senderInboxId } returns peerInbox
+            every { encodedContent.type } returns ContentTypeText
+            every { content<Any>() } returns "Should be ignored"
+            every { body } returns "Should be ignored"
+            every { sentAt } returns Date(2_000L)
+        }
+
+        val repoScope = CoroutineScope(SupervisorJob() + testDispatcher)
+        val repo = ConversationRepository(
+            engine = mockEngine,
+            repositoryScope = repoScope,
+            ioDispatcher = testDispatcher,
+            syncIntervalMs = 5_000L,
+            nicknameStorage = nicknameStorage
+        )
+        try {
+            repo.conversationPreviews.test {
+                assertTrue(awaitItem().isEmpty())
+
+                testScheduler.runCurrent()
+                allStream.emit(firstMsg)
+                val populated = awaitItem()
+                assertTrue(populated.containsKey(convId))
+
+                val delRes = repo.deleteContact(convDm)
+                assertTrue(delRes.isSuccess)
+                coVerify(exactly = 1) { mockDm.updateConsentState(ConsentState.DENIED) }
+                assertTrue(nicknameStorage.snapshot.value.localNicknames.isEmpty())
+                assertTrue(nicknameStorage.snapshot.value.sharedNicknames.isEmpty())
+
+                val cleared = awaitItem()
+                assertFalse(cleared.containsKey(convId))
+
+                repo.incomingMessages.test {
+                    allStream.emit(blockedMsg)
+                    testScheduler.runCurrent()
+                    expectNoEvents()
+                    cancelAndIgnoreRemainingEvents()
+                }
+                expectNoEvents()
+                cancelAndIgnoreRemainingEvents()
+            }
+        } finally {
+            repoScope.cancel()
+            repo.close()
+        }
+    }
+
+    @Test
+    fun test_createConversation_restoresPreviouslyDeletedContact() = runTest(testDispatcher) {
+        val peerInbox = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        val convId = "dm_restore_1"
+        every { mockClient.inboxId } returns testSenderAddress
+
+        var currentConsent = ConsentState.ALLOWED
+        val mockDm = mockk<Dm>(relaxed = true) {
+            every { id } returns convId
+            every { this@mockk.peerInboxId } returns peerInbox
+            coEvery { consentState() } answers { currentConsent }
+            coEvery { updateConsentState(any()) } answers {
+                currentConsent = firstArg()
+                Unit
+            }
+        }
+        val convDm = Conversation.Dm(mockDm)
+        val allStream = MutableSharedFlow<DecodedMessage>()
+        every { mockConversations.streamAllMessages() } returns allStream
+        coEvery { mockConversations.findConversation(convId) } returns convDm
+        coEvery { mockConversations.findOrCreateDm(peerInbox) } returns mockDm
+
+        val restoredMsg = mockk<DecodedMessage>(relaxed = true) {
+            every { id } returns "msg_after_restore"
+            every { conversationId } returns convId
+            every { senderInboxId } returns peerInbox
+            every { encodedContent.type } returns ContentTypeText
+            every { content<Any>() } returns "Back again"
+            every { body } returns "Back again"
+            every { sentAt } returns Date(5_000L)
+        }
+
+        val repoScope = CoroutineScope(SupervisorJob() + testDispatcher)
+        val repo = ConversationRepository(
+            engine = mockEngine,
+            repositoryScope = repoScope,
+            ioDispatcher = testDispatcher,
+            syncIntervalMs = 5_000L
+        )
+        try {
+            testScheduler.runCurrent()
+            assertTrue(repo.deleteContact(convDm).isSuccess)
+            assertEquals(ConsentState.DENIED, currentConsent)
+
+            val recreated = repo.createConversation(peerInbox)
+            assertTrue(recreated.isSuccess)
+            assertEquals(ConsentState.ALLOWED, currentConsent)
+            coVerify(exactly = 1) { mockDm.updateConsentState(ConsentState.ALLOWED) }
+
+            repo.incomingMessages.test {
+                allStream.emit(restoredMsg)
+                testScheduler.runCurrent()
+                val received = awaitItem()
+                assertEquals("msg_after_restore", received.id)
+                cancelAndIgnoreRemainingEvents()
+            }
+            assertEquals("Back again", repo.conversationPreviews.value[convId]?.text)
+        } finally {
+            repoScope.cancel()
+            repo.close()
+        }
+    }
+
+    @Test
+    fun test_observeConversations_filtersDeniedConversations() = runTest(testDispatcher) {
+        val convStream = MutableSharedFlow<Conversation>()
+        val allowedConv = mockk<Conversation>(relaxed = true) {
+            every { id } returns "conv_allowed"
+            coEvery { consentState() } returns ConsentState.ALLOWED
+        }
+        val deniedConv = mockk<Conversation>(relaxed = true) {
+            every { id } returns "conv_denied"
+            coEvery { consentState() } returns ConsentState.DENIED
+        }
+        val streamedDeniedConv = mockk<Conversation>(relaxed = true) {
+            every { id } returns "conv_stream_denied"
+            coEvery { consentState() } returns ConsentState.DENIED
+        }
+
+        coEvery { mockConversations.list(consentStates = any()) } returns listOf(allowedConv, deniedConv)
+        every { mockConversations.stream() } returns convStream.asSharedFlow()
+
+        repository.observeConversations().test {
+            val initial = awaitItem()
+            assertEquals(listOf("conv_allowed"), initial.map { it.id })
+
+            convStream.emit(streamedDeniedConv)
+            testScheduler.runCurrent()
+            expectNoEvents()
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
 }

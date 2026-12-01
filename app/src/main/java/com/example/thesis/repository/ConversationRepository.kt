@@ -217,6 +217,9 @@ class ConversationRepository(
     private val _conversationPreviews = MutableStateFlow<Map<String, ConversationPreview>>(emptyMap())
     val conversationPreviews: StateFlow<Map<String, ConversationPreview>> = _conversationPreviews.asStateFlow()
 
+    // Cacheamos IDs con consentimiento DENIED para bloquear reapariciones en flujos o alertas locales.
+    private val deniedConversationIds = Collections.synchronizedSet(HashSet<String>())
+
     @Volatile
     private var hasSeededMessageBaseline: Boolean = seenMessageStorage.isBaselineEstablished()
 
@@ -240,6 +243,7 @@ class ConversationRepository(
                     while (isActive) {
                         try {
                             client.conversations.streamAllMessages().collect { msg ->
+                                if (isConversationDenied(client, msg.conversationId)) return@collect
                                 // Extraemos acuses de lectura y apodos antes de descartar tramas no textuales.
                                 processControlMessages(msg.conversationId, listOf(msg), emitLiveCallSignals = true)
                                 if (!msg.isDisplayableUserMessage()) return@collect
@@ -293,6 +297,28 @@ class ConversationRepository(
      */
     fun observeConversations(): Flow<List<Conversation>> = sharedConversationsFlow
 
+    private suspend fun isConversationDenied(client: Client, conversationId: String): Boolean {
+        if (conversationId.isBlank()) return false
+        if (conversationId in deniedConversationIds) return true
+        val conv = runCatching { client.conversations.findConversation(conversationId) }.getOrNull() ?: return false
+        val state = runCatching { conv.consentState() }.getOrNull()
+        if (state == ConsentState.DENIED) {
+            deniedConversationIds.add(conversationId)
+            return true
+        }
+        return false
+    }
+
+    private suspend fun isDeniedConversation(conv: Conversation): Boolean {
+        if (conv.id in deniedConversationIds) return true
+        val state = runCatching { conv.consentState() }.getOrNull()
+        if (state == ConsentState.DENIED) {
+            deniedConversationIds.add(conv.id)
+            return true
+        }
+        return false
+    }
+
     private suspend fun fetchConversationsWithConsent(client: Client): List<Conversation> {
         val allowedConsentStates = listOf(ConsentState.ALLOWED, ConsentState.UNKNOWN)
         try {
@@ -309,12 +335,13 @@ class ConversationRepository(
             syncAllSucceeded = false
             Log.w(TAG, "Conversations syncAllConversations failed: ${e.message}")
         }
-        val list = try {
+        val rawList = try {
             client.conversations.list(consentStates = allowedConsentStates)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             client.conversations.list()
         }
+        val list = rawList.filterNot { isDeniedConversation(it) }
         list.forEach { conv ->
             if (!syncAllSucceeded) {
                 // Si la sincronizacion global falla, sincronizamos cada conversacion individualmente para no perder mensajes nuevos.
@@ -340,7 +367,13 @@ class ConversationRepository(
     private fun createConversationsPipeline(client: Client): Flow<List<Conversation>> = channelFlow {
         // 1. Instantly emit local cached conversations from SQLCipher (0ms latency, eliminates cold-start delay)
         val initialCached = try {
-            client.conversations.list()
+            val rawCached = try {
+                client.conversations.list(consentStates = listOf(ConsentState.ALLOWED, ConsentState.UNKNOWN))
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                client.conversations.list()
+            }
+            rawCached.filterNot { isDeniedConversation(it) }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             emptyList()
@@ -382,8 +415,17 @@ class ConversationRepository(
         val collectorJob = launch {
             merge(networkStream, refreshStream).collect { newConv ->
                 if (newConv != null) {
+                    val state = runCatching { newConv.consentState() }.getOrNull()
+                    if (state == ConsentState.DENIED || newConv.id in deniedConversationIds) {
+                        deniedConversationIds.add(newConv.id)
+                        val removed = currentList.removeAll { it.id == newConv.id }
+                        if (removed) {
+                            send(currentList.toList())
+                        }
+                        return@collect
+                    }
                     try {
-                        if (newConv.consentState() == ConsentState.UNKNOWN) {
+                        if (state == ConsentState.UNKNOWN) {
                             newConv.updateConsentState(ConsentState.ALLOWED)
                         }
                     } catch (e: Exception) {
@@ -629,6 +671,7 @@ class ConversationRepository(
 
             try {
                 dm.updateConsentState(ConsentState.ALLOWED)
+                deniedConversationIds.remove(dm.id)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 Log.w(TAG, "Could not update DM consent state: ${e.message}")
@@ -937,12 +980,53 @@ class ConversationRepository(
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
             }
+            deniedConversationIds.add(group.id)
+            _conversationPreviews.update { it - group.id }
             conversationRefreshTrigger.emit(Unit)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Failed to leave group: ${e::class.java.simpleName}")
+            Result.failure(e)
+        }
+    }
+
+    // Denegamos el consentimiento del DM en XMTP y limpiamos alias, vistas previas y flujos del contacto.
+    suspend fun deleteContact(conversation: Conversation.Dm): Result<Unit> = withContext(ioDispatcher) {
+        val client = xmtpEngine.client
+            ?: return@withContext Result.failure(
+                IllegalStateException("XMTP engine is not ready (current state: ${xmtpEngine.state.value})")
+            )
+        try {
+            conversation.updateConsentState(ConsentState.DENIED)
+            try {
+                client.preferences.sync()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w(TAG, "Non-fatal consent sync after contact deletion: ${e::class.java.simpleName}")
+            }
+
+            val convId = conversation.id
+            val peerInboxId = conversation.dm.peerInboxId
+            deniedConversationIds.add(convId)
+            nicknameStorage.setLocalContactNickname(peerInboxId, null)
+            nicknameStorage.setLocalContactNickname(convId, null)
+            nicknameStorage.setSharedPeerNickname(peerInboxId, null)
+
+            _conversationPreviews.update { it - convId }
+            _peerReadTimestamps.update { it - convId }
+            _localReadTimestamps.update { it - convId }
+            callSignalRecordsByConv.remove(convId)
+            _callEventsByConversation.update { it - convId }
+            messageFlows.remove(convId)
+
+            conversationRefreshTrigger.emit(Unit)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to delete contact [conv=REDACTED]: ${e::class.java.simpleName}")
             Result.failure(e)
         }
     }
@@ -1020,6 +1104,7 @@ class ConversationRepository(
         _peerReadTimestamps.value = emptyMap()
         _localReadTimestamps.value = emptyMap()
         _conversationPreviews.value = emptyMap()
+        deniedConversationIds.clear()
     }
 
     // Recargamos la linea base desde almacenamiento tras restaurar mensajes vistos en una migracion.

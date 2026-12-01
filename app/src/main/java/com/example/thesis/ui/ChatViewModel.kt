@@ -159,6 +159,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val _isUpdatingGroup = MutableStateFlow(false)
     val isUpdatingGroup: StateFlow<Boolean> = _isUpdatingGroup.asStateFlow()
 
+    private val _isDeletingContact = MutableStateFlow(false)
+
     private val _isInitializing = MutableStateFlow(false)
     val isInitializing: StateFlow<Boolean> = _isInitializing.asStateFlow()
 
@@ -825,6 +827,36 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             _statusBanner.value = "Το ψευδώνυμο επαφής επαναφέρθηκε."
             logAction("IDENTITY", "Local contact nickname reset")
+        }
+    }
+
+    // Eliminamos el contacto localmente y denegamos su consentimiento en XMTP manteniendo la limpieza del estado.
+    fun deleteContact(conversation: Conversation.Dm) {
+        if (_isDeletingContact.value || _isShredding.value) return
+        _isDeletingContact.value = true
+        viewModelScope.launch {
+            try {
+                if (_selectedConversation.value?.id == conversation.id) {
+                    selectConversation(null)
+                }
+                sessionContainer.clearUnread(conversation.id)
+                lastSentReceiptPeerMsgId.remove(conversation.id)
+                lastAnnouncedNicknameByConv.remove(conversation.id)
+
+                repository.deleteContact(conversation)
+                    .onSuccess {
+                        _conversations.update { list -> list.filterNot { it.id == conversation.id } }
+                        sessionContainer.updateConversationsSnapshot(_conversations.value)
+                        _statusBanner.value = "Η επαφή διαγράφηκε."
+                        logAction("MLS", "Contact deleted [conv=${conversation.id.take(12)}...]")
+                    }
+                    .onFailure { err ->
+                        _statusBanner.value = err.message ?: "Αποτυχία διαγραφής επαφής."
+                        logAction("MLS", "Delete contact failed: ${err.message}", isError = true)
+                    }
+            } finally {
+                _isDeletingContact.value = false
+            }
         }
     }
 

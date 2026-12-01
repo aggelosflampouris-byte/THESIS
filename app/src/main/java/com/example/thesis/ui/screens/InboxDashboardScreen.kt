@@ -49,7 +49,7 @@ internal fun InboxDashboardScreen(
     nicknameSnapshot: NicknameSnapshot = NicknameSnapshot(),
     searchQuery: String = "",
     onSelectConversation: (Conversation) -> Unit,
-    onEditContactNickname: (Conversation) -> Unit = {},
+    onContactLongClick: (Conversation.Dm) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val trimmedQuery = searchQuery.trim()
@@ -158,9 +158,9 @@ internal fun InboxDashboardScreen(
                         unreadCount = unreadCounts[conv.id] ?: 0,
                         nicknameSnapshot = nicknameSnapshot,
                         onClick = { onSelectConversation(conv) },
-                        // Reservamos el alias local por pulsacion larga solo para contactos 1 a 1.
+                        // Reservamos el menu contextual por pulsacion larga solo para contactos 1 a 1.
                         onLongClick = if (conv is Conversation.Dm) {
-                            { onEditContactNickname(conv) }
+                            { onContactLongClick(conv) }
                         } else null
                     )
                     if (index < filteredEntries.lastIndex) {

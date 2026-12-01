@@ -779,6 +779,77 @@ internal fun EditContactNicknameDialog(
     )
 }
 
+// Menu minimalista tras pulsacion larga sobre un contacto para editar alias o eliminarlo.
+@Composable
+internal fun ContactActionsDialog(
+    contactLabel: String,
+    onEditNickname: () -> Unit,
+    onDeleteContact: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        properties = ScreenSecurityManager.dialogProperties(),
+        title = { Text(contactLabel) },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onEditNickname,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Ψευδώνυμο επαφής")
+                }
+                OutlinedButton(
+                    onClick = onDeleteContact,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Διαγραφή επαφής",
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Ακύρωση")
+            }
+        }
+    )
+}
+
+@Composable
+internal fun DeleteContactConfirmationDialog(
+    contactLabel: String,
+    onConfirmDelete: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        properties = ScreenSecurityManager.dialogProperties(),
+        title = { Text("Διαγραφή επαφής") },
+        text = {
+            Text(
+                "Η επαφή \"$contactLabel\" θα αφαιρεθεί από τις συνομιλίες σας και θα διαγραφεί το αποθηκευμένο της ψευδώνυμο.\n\nΜπορείτε να την προσθέσετε ξανά αργότερα με το Inbox ID ή τη διεύθυνσή της."
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirmDelete) {
+                Text("Διαγραφή", color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Ακύρωση")
+            }
+        }
+    )
+}
+
 // Dialogo minimalista para gestionar nombre, miembros, incorporaciones y salida de un grupo MLS.
 @Composable
 internal fun GroupInfoDialog(
