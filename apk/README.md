@@ -11,8 +11,8 @@ This directory contains the ready-to-install Android package (`.apk`) for physic
 | **Min SDK / Target SDK** | `26` (Android 8.0) / `35` (Android 15) |
 | **XMTP Environment** | `PRODUCTION` (MLS RFC 9420 + gRPC TLS) |
 | **Build Profile** | `release` (R8 Minified, Resource Shrunk, Non-Debuggable) |
-| **Size** | `28.9 MB` (`28,866,865 bytes`) |
-| **SHA-256 Checksum** | `69d31343a49c3f3f7ea3a2c97e1cbaafef4632441bad0c766f240f9a1c1c9132` |
+| **Size** | `28.9 MB` (`28,870,145 bytes`) |
+| **SHA-256 Checksum** | `e1ec0eff69622b7457520121aa2dcff784463c0a1eece2fe7b69c8c3007ac2aa` |
 | **Signer Verification** | `APK Signature Scheme v2 (Verified)` |
 | **Supported ABIs** | `arm64-v8a` (Physical 64-bit ARM Phones) |
 

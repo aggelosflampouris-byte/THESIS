@@ -1,5 +1,8 @@
 package com.example.thesis.call
 
+import com.example.thesis.xmtp.CallIceCandidate
+import com.example.thesis.xmtp.CallSignalType
+import java.util.LinkedHashMap
 import java.util.Locale
 
 enum class GlareResolution {
@@ -12,7 +15,7 @@ enum class CallTransportType {
     UNKNOWN
 }
 
-// Reglas puras de JVM para senalizacion de llamadas: TTL, desempate de glare y clasificacion ICE.
+// Reglas puras de JVM para senalizacion de llamadas: TTL, orden de fases, desempate de glare y buffer ICE.
 object CallSignalingPolicy {
     const val OFFER_TTL_MS: Long = 45_000L
     const val MAX_FUTURE_SKEW_MS: Long = 120_000L
@@ -20,6 +23,19 @@ object CallSignalingPolicy {
     // Ampliamos el margen de conexion a 30s para dar tiempo al handshake ICE/DTLS-SRTP en 4G/5G.
     const val CONNECT_TIMEOUT_MS: Long = 30_000L
     const val ICE_BATCH_DEBOUNCE_MS: Long = 300L
+    const val LIVE_SIGNAL_CACHE_WINDOW_MS: Long = 90_000L
+    const val ACTIVE_CALL_FAST_SYNC_MS: Long = 1_500L
+    const val ACTIVE_CALL_CONNECTED_SYNC_MS: Long = 4_000L
+    const val INITIAL_ICE_GATHER_WAIT_MS: Long = 900L
+
+    fun signalPhaseOrder(type: CallSignalType): Int = when (type) {
+        CallSignalType.OFFER -> 0
+        CallSignalType.ANSWER -> 1
+        CallSignalType.ICE_BATCH -> 2
+        CallSignalType.BUSY,
+        CallSignalType.REJECT,
+        CallSignalType.HANGUP -> 3
+    }
 
     private val ICE_CAND_TYPE_REGEX = Regex(
         pattern = """\btyp\s+(host|srflx|prflx|relay)\b""",
@@ -84,5 +100,73 @@ object CallSignalingPolicy {
         val isDirect = { kind: String -> kind == "host" || kind == "srflx" || kind == "prflx" }
         if (isDirect(local) || isDirect(remote)) return CallTransportType.DIRECT_P2P
         return CallTransportType.UNKNOWN
+    }
+}
+
+// Retiene candidatos ICE recibidos antes del OFFER correspondiente con expiracion por TTL y limite de memoria.
+internal class EarlyIceCandidateBuffer(
+    private val maxCalls: Int = 16,
+    private val maxCandidatesPerCall: Int = 128,
+    private val ttlMs: Long = CallSignalingPolicy.OFFER_TTL_MS
+) {
+    private data class Entry(
+        val createdAtMs: Long,
+        val candidates: MutableList<CallIceCandidate> = mutableListOf()
+    )
+
+    private val entries = LinkedHashMap<String, Entry>()
+
+    fun enqueue(
+        callId: String,
+        candidates: List<CallIceCandidate>,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        if (callId.isBlank() || candidates.isEmpty()) return
+        purgeExpiredLocked(nowMs)
+        var entry = entries[callId]
+        if (entry == null) {
+            if (entries.size >= maxCalls) {
+                val oldestKey = entries.entries.firstOrNull()?.key
+                if (oldestKey != null) {
+                    entries.remove(oldestKey)
+                }
+            }
+            entry = Entry(createdAtMs = nowMs)
+            entries[callId] = entry
+        }
+        val remaining = (maxCandidatesPerCall - entry.candidates.size).coerceAtLeast(0)
+        if (remaining > 0) {
+            entry.candidates.addAll(candidates.take(remaining))
+        }
+    }
+
+    fun drain(
+        callId: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<CallIceCandidate> {
+        if (callId.isBlank()) return emptyList()
+        val entry = entries.remove(callId) ?: return emptyList()
+        if (nowMs - entry.createdAtMs > ttlMs) return emptyList()
+        return entry.candidates.toList()
+    }
+
+    fun remove(callId: String) {
+        if (callId.isNotBlank()) {
+            entries.remove(callId)
+        }
+    }
+
+    fun clear() {
+        entries.clear()
+    }
+
+    private fun purgeExpiredLocked(nowMs: Long) {
+        val iterator = entries.entries.iterator()
+        while (iterator.hasNext()) {
+            val current = iterator.next()
+            if (nowMs - current.value.createdAtMs > ttlMs) {
+                iterator.remove()
+            }
+        }
     }
 }

@@ -131,7 +131,8 @@ internal class CallSessionManager(
         var isFrontCamera: Boolean = true,
         var hasRemoteVideo: Boolean = false,
         val outboundSignalChannel: Channel<CallSignal> = Channel(Channel.UNLIMITED),
-        var signalSenderJob: Job? = null
+        var signalSenderJob: Job? = null,
+        var signalSyncJob: Job? = null
     )
 
     private enum class SessionPhase {
@@ -157,6 +158,7 @@ internal class CallSessionManager(
 
     @Volatile
     private var activeSession: ActiveSession? = null
+    private val earlyIceBuffer = EarlyIceCandidateBuffer()
     private var ringTimeoutJob: Job? = null
     private var connectTimeoutJob: Job? = null
     private var endedDismissJob: Job? = null
@@ -220,6 +222,7 @@ internal class CallSessionManager(
             )
             startSignalSenderLocked(session)
             activeSession = session
+            startActiveCallSyncLocked(session)
             _callState.value = CallUiState.OutgoingRinging(
                 callId = callId,
                 conversationId = conversation.id,
@@ -327,8 +330,13 @@ internal class CallSessionManager(
             audioController.startInCallAudio(speakerOn = session.isSpeakerOn)
             scheduleConnectTimeoutLocked(session.callId)
 
+            val earlyIce = earlyIceBuffer.drain(session.callId)
+            if (earlyIce.isNotEmpty()) {
+                session.bufferedRemoteIce.addAll(earlyIce)
+            }
             val initialIce = session.bufferedRemoteIce.toList()
             session.bufferedRemoteIce.clear()
+            ioScope.launch { repository.syncCallSignals(session.conversationId) }
             webrtcEngine.acceptIncomingOfferAndCreateAnswer(
                 callId = session.callId,
                 remoteOfferSdp = offerSdp,
@@ -490,10 +498,12 @@ internal class CallSessionManager(
         _callState.value = CallUiState.Idle
         webrtcEngine.disposeSession(null)
         managerScope.launch {
+            earlyIceBuffer.clear()
             activeSession?.let { old ->
                 terminatedCallIds.add(old.callId)
                 old.outboundSignalChannel.close()
                 old.signalSenderJob?.cancel()
+                old.signalSyncJob?.cancel()
             }
             activeSession = null
         }
@@ -770,11 +780,13 @@ internal class CallSessionManager(
             isVideo = isVideo,
             phase = SessionPhase.INCOMING_RINGING,
             remoteOfferSdp = offerSdp,
+            bufferedRemoteIce = earlyIceBuffer.drain(signal.callId).toMutableList(),
             isSpeakerOn = isVideo,
             isCameraEnabled = isVideo
         )
         startSignalSenderLocked(session)
         activeSession = session
+        startActiveCallSyncLocked(session)
         _callState.value = CallUiState.IncomingRinging(
             callId = session.callId,
             conversationId = session.conversationId,
@@ -821,10 +833,22 @@ internal class CallSessionManager(
     }
 
     private fun handleIncomingIceBatchLocked(incoming: IncomingCallSignal) {
-        val session = activeSession ?: return
-        if (session.callId != incoming.signal.callId) return
+        val callId = incoming.signal.callId
+        if (callId.isBlank() || callId in terminatedCallIds) return
         val candidates = incoming.signal.iceCandidates
         if (candidates.isEmpty()) return
+
+        val session = activeSession
+        if (session == null || session.callId != callId) {
+            // Conservamos los lotes ICE tempranos para aplicarlos en cuanto se procese el OFFER correspondiente.
+            earlyIceBuffer.enqueue(callId, candidates)
+            diagnosticsLogger(
+                "CALL",
+                "Buffered early ICE batch (${candidates.size}) for call=${callId.take(8)}",
+                false
+            )
+            return
+        }
 
         if (session.phase == SessionPhase.INCOMING_RINGING) {
             session.bufferedRemoteIce.addAll(candidates)
@@ -839,6 +863,7 @@ internal class CallSessionManager(
     ) {
         if (incoming.signal.callId.isNotBlank()) {
             terminatedCallIds.add(incoming.signal.callId)
+            earlyIceBuffer.remove(incoming.signal.callId)
         }
         val session = activeSession ?: return
         if (session.callId != incoming.signal.callId) return
@@ -939,8 +964,10 @@ internal class CallSessionManager(
         CallForegroundService.stop(appContext)
 
         if (session != null) {
+            earlyIceBuffer.remove(session.callId)
             session.outboundSignalChannel.close()
             session.signalSenderJob?.cancel()
+            session.signalSyncJob?.cancel()
             webrtcEngine.disposeSession(session.callId)
         } else {
             webrtcEngine.disposeSession(null)
@@ -951,21 +978,46 @@ internal class CallSessionManager(
         }
     }
 
+    // Sondeamos la conversacion mientras dura el handshake para recibir ANSWER e ICE aunque el chat este cerrado.
+    private fun startActiveCallSyncLocked(session: ActiveSession) {
+        session.signalSyncJob?.cancel()
+        session.signalSyncJob = ioScope.launch {
+            while (activeSession?.callId == session.callId) {
+                repository.syncCallSignals(session.conversationId)
+                val currentPhase = activeSession?.takeIf { it.callId == session.callId }?.phase ?: break
+                val intervalMs = if (currentPhase == SessionPhase.ACTIVE) {
+                    CallSignalingPolicy.ACTIVE_CALL_CONNECTED_SYNC_MS
+                } else {
+                    CallSignalingPolicy.ACTIVE_CALL_FAST_SYNC_MS
+                }
+                delay(intervalMs)
+            }
+        }
+    }
+
     private fun startSignalSenderLocked(session: ActiveSession) {
         session.signalSenderJob = ioScope.launch {
             for (signal in session.outboundSignalChannel) {
                 val res = repository.sendCallSignal(session.conversationId, signal)
-                if (res.isFailure && (signal.type == CallSignalType.OFFER || signal.type == CallSignalType.ANSWER)) {
-                    managerScope.launch {
-                        if (activeSession?.callId == session.callId) {
-                            teardownSessionLocked(
-                                endReasonText = "Αποτυχία αποστολής σήματος XMTP",
-                                signalToSend = null,
-                                targetConvId = session.conversationId
-                            )
+                if (res.isFailure) {
+                    if (signal.type == CallSignalType.OFFER || signal.type == CallSignalType.ANSWER) {
+                        managerScope.launch {
+                            if (activeSession?.callId == session.callId) {
+                                teardownSessionLocked(
+                                    endReasonText = "Αποτυχία αποστολής σήματος XMTP",
+                                    signalToSend = null,
+                                    targetConvId = session.conversationId
+                                )
+                            }
                         }
+                        break
+                    } else if (signal.type == CallSignalType.ICE_BATCH) {
+                        diagnosticsLogger(
+                            "CALL",
+                            "Αποτυχία αποστολής ICE batch [call=${session.callId.take(8)}]: ${res.exceptionOrNull()?.message}",
+                            true
+                        )
                     }
-                    break
                 }
             }
         }
@@ -1018,10 +1070,12 @@ internal class CallSessionManager(
         runCatching { webrtcEngine.disposeSession(null) }
         runCatching {
             managerScope.launch {
+                earlyIceBuffer.clear()
                 activeSession?.let { old ->
                     terminatedCallIds.add(old.callId)
                     old.outboundSignalChannel.close()
                     old.signalSenderJob?.cancel()
+                    old.signalSyncJob?.cancel()
                 }
                 activeSession = null
             }

@@ -2,6 +2,7 @@ package com.example.thesis.repository
 
 import android.util.Log
 import com.example.thesis.call.CallHistoryPolicy
+import com.example.thesis.call.CallSignalingPolicy
 import com.example.thesis.call.ChatCallEvent
 import com.example.thesis.call.DecodedCallSignalRecord
 import com.example.thesis.identity.InMemoryNicknameStorage
@@ -1226,7 +1227,14 @@ class ConversationRepository(
 
         // 1. Instantly load local cached messages from SQLite to eliminate initial UI latency (0ms wait)
         val initialCached = fetchMessagesSafely(conversation)
-        processControlMessages(conversation.id, initialCached)
+        // Permitimos que senales de llamada recientes ya sincronizadas en cache sigan llegando a WebRTC al abrir el chat.
+        val freshSignalCutoffMs = System.currentTimeMillis() - CallSignalingPolicy.LIVE_SIGNAL_CACHE_WINDOW_MS
+        processControlMessages(
+            conversationId = conversation.id,
+            rawMessages = initialCached,
+            emitLiveCallSignals = true,
+            minLiveSignalTimestampMs = freshSignalCutoffMs
+        )
         val initialCachedIds = mutableListOf<String>()
         val initialSnapshot = synchronized(mapLock) {
             initialCached.filter { it.isDisplayableUserMessage() }.forEach { msg ->
@@ -1470,6 +1478,35 @@ class ConversationRepository(
             }
         }
 
+    // Sincronizamos activamente una conversacion durante una llamada para recuperar ANSWER/ICE fuera de la pantalla del chat.
+    suspend fun syncCallSignals(conversationId: String): Result<Unit> = withContext(ioDispatcher) {
+        if (conversationId.isBlank() || conversationId in deniedConversationIds) {
+            return@withContext Result.success(Unit)
+        }
+        val client = xmtpEngine.client
+            ?: return@withContext Result.failure(
+                IllegalStateException("XMTP engine is not ready (current state: ${xmtpEngine.state.value})")
+            )
+        runCatching {
+            val conversation = client.conversations.findConversation(conversationId) ?: return@runCatching
+            if (isDeniedConversation(conversation)) return@runCatching
+            try {
+                conversation.sync()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w(TAG, "syncCallSignals sync warning: ${e::class.java.simpleName}")
+            }
+            val recent = try {
+                conversation.messages(limit = 30)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                fetchMessagesSafely(conversation)
+            }
+            processControlMessages(conversationId, recent, emitLiveCallSignals = true)
+        }
+    }
+
     suspend fun sendCallSignal(conversationId: String, signal: CallSignal): Result<String> =
         withContext(ioDispatcher) {
             val client = xmtpEngine.client
@@ -1480,10 +1517,34 @@ class ConversationRepository(
             runCatching {
                 val conversation = client.conversations.findConversation(conversationId)
                     ?: throw NoSuchElementException("Conversation not found for ID: $conversationId")
-                val msgId = conversation.send(
-                    signal,
-                    SendOptions(contentType = ContentTypeCallSignal)
-                )
+
+                var lastError: Throwable? = null
+                var msgId = ""
+                // Reintentamos con sync previo ante contencion transitoria de commits MLS simultaneos.
+                for (attempt in 1..3) {
+                    try {
+                        msgId = conversation.send(
+                            signal,
+                            SendOptions(contentType = ContentTypeCallSignal)
+                        )
+                        lastError = null
+                        break
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        lastError = e
+                        if (attempt < 3) {
+                            try {
+                                conversation.sync()
+                            } catch (syncEx: Exception) {
+                                if (syncEx is CancellationException) throw syncEx
+                            }
+                            delay(200L * attempt)
+                        }
+                    }
+                }
+                if (lastError != null) throw lastError
+
                 recordCallSignalAndRefreshHistory(
                     conversationId = conversationId,
                     record = DecodedCallSignalRecord(
@@ -1499,6 +1560,17 @@ class ConversationRepository(
                     conversation.sync()
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
+                }
+                // Procesamos tramas nuevas tras el sync aunque el chat no este abierto en pantalla.
+                val recent = try {
+                    conversation.messages(limit = 30)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                if (recent.isNotEmpty()) {
+                    processControlMessages(conversationId, recent, emitLiveCallSignals = true)
                 }
                 messageRefreshTrigger.tryEmit(conversationId)
                 msgId
@@ -1678,7 +1750,8 @@ class ConversationRepository(
     private fun processControlMessages(
         conversationId: String,
         rawMessages: List<DecodedMessage>,
-        emitLiveCallSignals: Boolean = false
+        emitLiveCallSignals: Boolean = false,
+        minLiveSignalTimestampMs: Long? = null
     ) {
         if (conversationId.isBlank() || rawMessages.isEmpty()) return
         val localInboxId = xmtpEngine.client?.inboxId.orEmpty()
@@ -1719,7 +1792,12 @@ class ConversationRepository(
         val allCallSignalMessages = rawMessages
             .asSequence()
             .filter { it.isCallSignalMessage() }
-            .sortedBy { it.resolvedTimestampMs() }
+            .sortedWith(
+                compareBy<DecodedMessage> { it.resolvedTimestampMs() }
+                    .thenBy { msg ->
+                        msg.extractCallSignal()?.type?.let(CallSignalingPolicy::signalPhaseOrder) ?: Int.MAX_VALUE
+                    }
+            )
             .toList()
 
         if (allCallSignalMessages.isNotEmpty()) {
@@ -1787,11 +1865,22 @@ class ConversationRepository(
             val sender = msg.senderInboxId
             val isFromPeer = sender.isNotBlank() &&
                 (localInboxId.isBlank() || !sender.equals(localInboxId, ignoreCase = true))
-            // Evitamos reemitir la misma senal entre el stream global, el stream del chat y el worker.
-            val shouldEmit = if (msgId.isNotBlank()) processedCallSignalIds.add(msgId) else true
-            if (!isFromPeer || !shouldEmit) continue
+            if (!isFromPeer) continue
 
             val parsed = msg.extractCallSignal() ?: continue
+            val signalTs = msg.resolvedTimestampMs().takeIf { it > 0L } ?: parsed.timestampMs
+            // Descartamos senales historicas de sesiones pasadas para no reabrir llamadas viejas al entrar al chat.
+            if (minLiveSignalTimestampMs != null && signalTs < minLiveSignalTimestampMs) {
+                if (msgId.isNotBlank()) {
+                    processedCallSignalIds.add(msgId)
+                }
+                continue
+            }
+
+            // Evitamos reemitir la misma senal entre el stream global, el stream del chat y el worker.
+            val shouldEmit = if (msgId.isNotBlank()) processedCallSignalIds.add(msgId) else true
+            if (!shouldEmit) continue
+
             if (parsed.type == com.example.thesis.xmtp.CallSignalType.OFFER) {
                 if (parsed.callId in resolvedCallIds) continue
                 if (latestPeerOfferCallId != null && parsed.callId != latestPeerOfferCallId) continue
@@ -1801,7 +1890,7 @@ class ConversationRepository(
                     messageId = msgId,
                     conversationId = conversationId,
                     senderInboxId = sender,
-                    sentAtMs = msg.resolvedTimestampMs().takeIf { it > 0L } ?: parsed.timestampMs,
+                    sentAtMs = signalTs,
                     signal = parsed
                 )
             )

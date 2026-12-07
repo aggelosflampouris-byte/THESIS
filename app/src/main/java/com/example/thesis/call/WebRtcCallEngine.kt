@@ -88,9 +88,13 @@ internal class WebRtcCallEngine(
     private var isCapturing: Boolean = false
 
     private var hasRemoteDescription: Boolean = false
+    private var localSdpDispatched: Boolean = false
+    private var pendingLocalSdpIsOffer: Boolean = false
+    private var pendingFallbackLocalSdp: String? = null
     private val pendingRemoteIce = mutableListOf<CallIceCandidate>()
     private val outboundIceBuffer = mutableListOf<CallIceCandidate>()
     private var iceFlushJob: Job? = null
+    private var sdpGatherJob: Job? = null
 
     // Mantenemos un EglBase compartido para evitar fallos si Compose desmonta SurfaceViewRenderer tras finalizar la llamada.
     fun getOrCreateEglBaseContext(): EglBase.Context? {
@@ -309,6 +313,7 @@ internal class WebRtcCallEngine(
 
     fun shutdown() {
         disposeSession(null)
+        sdpGatherJob?.cancel()
         iceFlushJob?.cancel()
         engineScope.cancel()
         webrtcExecutor.shutdown()
@@ -350,6 +355,9 @@ internal class WebRtcCallEngine(
         isFrontCamera = true
         isCapturing = false
         hasRemoteDescription = false
+        localSdpDispatched = false
+        pendingLocalSdpIsOffer = false
+        pendingFallbackLocalSdp = null
         pendingRemoteIce.clear()
         outboundIceBuffer.clear()
 
@@ -531,10 +539,21 @@ internal class WebRtcCallEngine(
                 override fun onSetSuccess() {
                     runOnWebRtc {
                         if (activeCallId != callId) return@runOnWebRtc
-                        if (isOffer) {
-                            listener.onLocalOfferCreated(callId, sdp.description)
+                        val currentPc = peerConnection ?: return@runOnWebRtc
+                        localSdpDispatched = false
+                        pendingLocalSdpIsOffer = isOffer
+                        pendingFallbackLocalSdp = sdp.description
+                        if (currentPc.iceGatheringState() == PeerConnection.IceGatheringState.COMPLETE) {
+                            dispatchPendingLocalSdpOnExecutor(callId)
                         } else {
-                            listener.onLocalAnswerCreated(callId, sdp.description)
+                            // Esperamos brevemente para incrustar candidatos iniciales en el SDP antes de enviarlo por XMTP.
+                            sdpGatherJob?.cancel()
+                            sdpGatherJob = engineScope.launch {
+                                delay(CallSignalingPolicy.INITIAL_ICE_GATHER_WAIT_MS)
+                                runOnWebRtc {
+                                    dispatchPendingLocalSdpOnExecutor(callId)
+                                }
+                            }
                         }
                     }
                 }
@@ -545,6 +564,35 @@ internal class WebRtcCallEngine(
                     listener.onEngineError(callId, "setLocalDescription failed: ${error ?: "unknown"}")
                 }
             }, sdp)
+        }
+    }
+
+    private fun dispatchPendingLocalSdpOnExecutor(callId: String) {
+        sdpGatherJob?.cancel()
+        sdpGatherJob = null
+        if (activeCallId != callId || localSdpDispatched) return
+        val fallback = pendingFallbackLocalSdp ?: return
+        pendingFallbackLocalSdp = null
+        localSdpDispatched = true
+
+        val finalSdp = peerConnection?.localDescription?.description?.takeIf { it.isNotBlank() } ?: fallback
+        val embeddedCount = finalSdp.lineSequence().count { line ->
+            line.startsWith("a=candidate:", ignoreCase = true)
+        }
+        listener.onCallDiagnostic(
+            callId,
+            "Local ${if (pendingLocalSdpIsOffer) "OFFER" else "ANSWER"} ready (embeddedCandidates=$embeddedCount)"
+        )
+        if (pendingLocalSdpIsOffer) {
+            listener.onLocalOfferCreated(callId, finalSdp)
+        } else {
+            listener.onLocalAnswerCreated(callId, finalSdp)
+        }
+
+        // Eliminamos candidatos ya embebidos en el SDP final y enviamos el resto como trickle posterior.
+        outboundIceBuffer.removeAll { it.candidate.isNotBlank() && finalSdp.contains(it.candidate) }
+        if (outboundIceBuffer.isNotEmpty()) {
+            flushOutboundIceOnExecutor(callId)
         }
     }
 
@@ -591,6 +639,9 @@ internal class WebRtcCallEngine(
         override fun onIceGatheringChange(newState: PeerConnection.IceGatheringState?) {
             if (newState == PeerConnection.IceGatheringState.COMPLETE) {
                 runOnWebRtc {
+                    if (!localSdpDispatched && pendingFallbackLocalSdp != null) {
+                        dispatchPendingLocalSdpOnExecutor(callId)
+                    }
                     flushOutboundIceOnExecutor(callId)
                 }
             }
@@ -652,7 +703,7 @@ internal class WebRtcCallEngine(
     }
 
     private fun scheduleDebouncedIceFlush(callId: String) {
-        if (iceFlushJob?.isActive == true) return
+        if (!localSdpDispatched || iceFlushJob?.isActive == true) return
         // Agrupamos candidatos ICE durante 300 ms para no saturar la rafaga de mensajes MLS.
         iceFlushJob = engineScope.launch {
             delay(CallSignalingPolicy.ICE_BATCH_DEBOUNCE_MS)
@@ -665,7 +716,7 @@ internal class WebRtcCallEngine(
     private fun flushOutboundIceOnExecutor(callId: String) {
         iceFlushJob?.cancel()
         iceFlushJob = null
-        if (activeCallId != callId || outboundIceBuffer.isEmpty()) return
+        if (activeCallId != callId || !localSdpDispatched || outboundIceBuffer.isEmpty()) return
         val batch = outboundIceBuffer.toList()
         outboundIceBuffer.clear()
         val hostCount = batch.count { it.candidate.contains(" typ host", ignoreCase = true) }
@@ -700,10 +751,15 @@ internal class WebRtcCallEngine(
     }
 
     private fun disposeSessionOnExecutor() {
+        sdpGatherJob?.cancel()
+        sdpGatherJob = null
         iceFlushJob?.cancel()
         iceFlushJob = null
         activeCallId = null
         hasRemoteDescription = false
+        localSdpDispatched = false
+        pendingLocalSdpIsOffer = false
+        pendingFallbackLocalSdp = null
         isVideoSession = false
         isFrontCamera = true
         pendingRemoteIce.clear()

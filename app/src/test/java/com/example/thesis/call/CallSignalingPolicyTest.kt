@@ -1,5 +1,7 @@
 package com.example.thesis.call
 
+import com.example.thesis.xmtp.CallIceCandidate
+import com.example.thesis.xmtp.CallSignalType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -73,5 +75,57 @@ class CallSignalingPolicyTest {
         assertTrue(CallSignalingPolicy.isVideoOffer(sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111", reason = "video"))
         assertTrue(CallSignalingPolicy.isVideoOffer(sdp = "v=0\r\nm=audio 9...\r\nm=video 9 UDP/TLS/RTP/SAVPF 96", reason = null))
         assertFalse(CallSignalingPolicy.isVideoOffer(sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111", reason = null))
+    }
+
+    @Test
+    fun signalPhaseOrder_ordersOfferBeforeAnswerBeforeIceBeforeTerminal() {
+        val shuffled = listOf(
+            CallSignalType.HANGUP,
+            CallSignalType.ICE_BATCH,
+            CallSignalType.ANSWER,
+            CallSignalType.OFFER,
+            CallSignalType.REJECT,
+            CallSignalType.BUSY
+        )
+        val ordered = shuffled.sortedBy(CallSignalingPolicy::signalPhaseOrder)
+        assertEquals(
+            listOf(
+                CallSignalType.OFFER,
+                CallSignalType.ANSWER,
+                CallSignalType.ICE_BATCH,
+                CallSignalType.HANGUP,
+                CallSignalType.REJECT,
+                CallSignalType.BUSY
+            ),
+            ordered
+        )
+    }
+
+    @Test
+    fun earlyIceCandidateBuffer_buffersDrainsExpiresAndEvictsCleanly() {
+        val buffer = EarlyIceCandidateBuffer(maxCalls = 2, maxCandidatesPerCall = 3, ttlMs = 1_000L)
+        val cand1 = CallIceCandidate("0", 0, "candidate:1 1 udp 1 192.168.1.2 5000 typ host")
+        val cand2 = CallIceCandidate("0", 0, "candidate:2 1 udp 2 198.51.100.3 6000 typ srflx")
+        val cand3 = CallIceCandidate("0", 0, "candidate:3 1 udp 3 198.51.100.4 7000 typ srflx")
+        val cand4 = CallIceCandidate("0", 0, "candidate:4 1 udp 4 198.51.100.5 8000 typ srflx")
+
+        buffer.enqueue("call-1", listOf(cand1, cand2), nowMs = 10_000L)
+        buffer.enqueue("call-1", listOf(cand3, cand4), nowMs = 10_200L)
+        // Solo se retienen hasta maxCandidatesPerCall=3 y drain() vacia el buffer.
+        assertEquals(listOf(cand1, cand2, cand3), buffer.drain("call-1", nowMs = 10_500L))
+        assertTrue(buffer.drain("call-1", nowMs = 10_600L).isEmpty())
+
+        // Expiracion por TTL.
+        buffer.enqueue("call-expired", listOf(cand1), nowMs = 20_000L)
+        assertTrue(buffer.drain("call-expired", nowMs = 21_001L).isEmpty())
+
+        // Eviccion LRU/FIFO cuando se supera maxCalls=2.
+        buffer.enqueue("call-a", listOf(cand1), nowMs = 30_000L)
+        buffer.enqueue("call-b", listOf(cand2), nowMs = 30_100L)
+        buffer.enqueue("call-c", listOf(cand3), nowMs = 30_200L)
+        assertTrue(buffer.drain("call-a", nowMs = 30_300L).isEmpty())
+        assertEquals(listOf(cand2), buffer.drain("call-b", nowMs = 30_300L))
+        buffer.remove("call-c")
+        assertTrue(buffer.drain("call-c", nowMs = 30_300L).isEmpty())
     }
 }

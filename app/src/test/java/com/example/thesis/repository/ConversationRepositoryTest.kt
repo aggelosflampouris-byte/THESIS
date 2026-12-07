@@ -4,6 +4,7 @@ import android.util.Log
 import app.cash.turbine.test
 import com.example.thesis.identity.InMemoryNicknameStorage
 import com.example.thesis.notifications.InMemorySeenMessageStorage
+import com.example.thesis.xmtp.CallIceCandidate
 import com.example.thesis.xmtp.CallSignal
 import com.example.thesis.xmtp.CallSignalType
 import com.example.thesis.xmtp.ContentTypeCallSignal
@@ -1477,5 +1478,166 @@ class ConversationRepositoryTest {
             expectNoEvents()
             cancelAndIgnoreRemainingEvents()
         }
+    }
+
+    @Test
+    fun test_observeMessages_emitsFreshCachedCallSignalsWhileSuppressingStaleHistory() = runTest(testDispatcher) {
+        every { mockClient.inboxId } returns testSenderAddress
+        val nowMs = System.currentTimeMillis()
+        val convStream = MutableSharedFlow<DecodedMessage>()
+        every { mockConversation.streamMessages() } returns convStream
+
+        val staleOffer = mockk<DecodedMessage>(relaxed = true) {
+            every { id } returns "sig_stale_offer"
+            every { conversationId } returns testConvId
+            every { senderInboxId } returns testPeerAddress
+            every { encodedContent.type } returns ContentTypeCallSignal
+            every { content<Any>() } returns CallSignal(
+                callId = "call-stale-history",
+                type = CallSignalType.OFFER,
+                timestampMs = nowMs - 300_000L,
+                sdp = "v=0"
+            )
+            every { sentAt } returns Date(nowMs - 300_000L)
+        }
+        val freshIce = mockk<DecodedMessage>(relaxed = true) {
+            every { id } returns "sig_fresh_ice"
+            every { conversationId } returns testConvId
+            every { senderInboxId } returns testPeerAddress
+            every { encodedContent.type } returns ContentTypeCallSignal
+            every { content<Any>() } returns CallSignal(
+                callId = "call-live-1",
+                type = CallSignalType.ICE_BATCH,
+                timestampMs = nowMs - 2_000L,
+                iceCandidates = listOf(CallIceCandidate("0", 0, "candidate:1 1 udp 1 192.168.1.2 5000 typ host"))
+            )
+            every { sentAt } returns Date(nowMs - 2_000L)
+        }
+        val freshOffer = mockk<DecodedMessage>(relaxed = true) {
+            every { id } returns "sig_fresh_offer"
+            every { conversationId } returns testConvId
+            every { senderInboxId } returns testPeerAddress
+            every { encodedContent.type } returns ContentTypeCallSignal
+            every { content<Any>() } returns CallSignal(
+                callId = "call-live-1",
+                type = CallSignalType.OFFER,
+                timestampMs = nowMs - 2_000L,
+                sdp = "v=0"
+            )
+            every { sentAt } returns Date(nowMs - 2_000L)
+        }
+
+        // Colocamos ICE_BATCH antes que OFFER con el mismo sello temporal para verificar el orden de fase.
+        coEvery { mockConversation.messages() } returns listOf(staleOffer, freshIce, freshOffer)
+
+        val repoScope = CoroutineScope(SupervisorJob() + testDispatcher)
+        val repo = ConversationRepository(
+            engine = mockEngine,
+            repositoryScope = repoScope,
+            ioDispatcher = testDispatcher,
+            syncIntervalMs = 0L
+        )
+        try {
+            repo.incomingCallSignals.test {
+                repo.observeMessages(mockConversation).test {
+                    awaitItem()
+                    testScheduler.runCurrent()
+                    cancelAndIgnoreRemainingEvents()
+                }
+                val first = awaitItem()
+                val second = awaitItem()
+                assertEquals(CallSignalType.OFFER, first.signal.type)
+                assertEquals("call-live-1", first.signal.callId)
+                assertEquals(CallSignalType.ICE_BATCH, second.signal.type)
+                assertEquals("call-live-1", second.signal.callId)
+                expectNoEvents()
+                cancelAndIgnoreRemainingEvents()
+            }
+        } finally {
+            repoScope.cancel()
+            repo.close()
+        }
+    }
+
+    @Test
+    fun test_syncCallSignals_fetchesRecentSignalsAndOrdersAnswerBeforeIceBatch() = runTest(testDispatcher) {
+        every { mockClient.inboxId } returns testSenderAddress
+        val iceMsg = mockk<DecodedMessage>(relaxed = true) {
+            every { id } returns "sig_sync_ice"
+            every { conversationId } returns testConvId
+            every { senderInboxId } returns testPeerAddress
+            every { encodedContent.type } returns ContentTypeCallSignal
+            every { content<Any>() } returns CallSignal(
+                callId = "call-sync-1",
+                type = CallSignalType.ICE_BATCH,
+                timestampMs = 10_000L,
+                iceCandidates = listOf(CallIceCandidate("0", 0, "candidate:1 1 udp 1 192.168.1.3 5001 typ host"))
+            )
+            every { sentAt } returns Date(10_000L)
+        }
+        val answerMsg = mockk<DecodedMessage>(relaxed = true) {
+            every { id } returns "sig_sync_answer"
+            every { conversationId } returns testConvId
+            every { senderInboxId } returns testPeerAddress
+            every { encodedContent.type } returns ContentTypeCallSignal
+            every { content<Any>() } returns CallSignal(
+                callId = "call-sync-1",
+                type = CallSignalType.ANSWER,
+                timestampMs = 10_000L,
+                sdp = "v=0"
+            )
+            every { sentAt } returns Date(10_000L)
+        }
+
+        coEvery {
+            mockConversation.messages(
+                limit = 30,
+                beforeNs = any(),
+                afterNs = any(),
+                direction = any(),
+                deliveryStatus = any(),
+                excludedContentTypes = any(),
+                excludeSenderInboxIds = any(),
+                insertedAfterNs = any(),
+                insertedBeforeNs = any(),
+                sortBy = any()
+            )
+        } returns listOf(iceMsg, answerMsg)
+
+        repository.incomingCallSignals.test {
+            val res = repository.syncCallSignals(testConvId)
+            assertTrue(res.isSuccess)
+            coVerify(atLeast = 1) { mockConversation.sync() }
+
+            val first = awaitItem()
+            val second = awaitItem()
+            assertEquals(CallSignalType.ANSWER, first.signal.type)
+            assertEquals(CallSignalType.ICE_BATCH, second.signal.type)
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun test_sendCallSignal_retriesAfterSyncOnTransientMlsFailure() = runTest(testDispatcher) {
+        var attempts = 0
+        coEvery { mockConversation.send(any<Any>(), any<SendOptions>()) } answers {
+            attempts++
+            if (attempts == 1) {
+                throw IllegalStateException("Transient MLS epoch conflict")
+            }
+            "call_retry_ok"
+        }
+
+        val answer = CallSignal(
+            callId = "call-retry-1",
+            type = CallSignalType.ANSWER,
+            timestampMs = 12_000L,
+            sdp = "v=0"
+        )
+        val res = repository.sendCallSignal(testConvId, answer)
+        assertTrue(res.isSuccess)
+        assertEquals("call_retry_ok", res.getOrNull())
+        assertEquals(2, attempts)
+        coVerify(atLeast = 2) { mockConversation.sync() }
     }
 }
